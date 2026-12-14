@@ -1,6 +1,11 @@
 FROM node:24-alpine
 WORKDIR /app
 
+# The app has no dependencies and runs with node only. npm, npx and corepack ship with the
+# base image and carry their own bundled packages (npm's tar had 22 HIGH findings in Trivy).
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+      /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack
+
 # Build-time metadata: the image carries the revision it was made from.
 ARG BUILD_REVISION=local
 ENV BUILD_REVISION=${BUILD_REVISION}
