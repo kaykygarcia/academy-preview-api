@@ -59,3 +59,4 @@ When the lab is no longer needed, closing a PR removes only that PR's ECS servic
 - [Main CI workflow](https://github.com/kaykygarcia/academy-preview-api/blob/main/.github/workflows/ci.yml)
 - [Terraform infrastructure](https://github.com/kaykygarcia/academy-preview-api/tree/main/infra)
 - [Dashboard API function](https://github.com/kaykygarcia/academy-preview-dashboard/blob/main/functions/api/overview.js)
+Each preview is scanned and signed by ReleaseGuard before it is deployed.
