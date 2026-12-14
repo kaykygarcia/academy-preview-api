@@ -185,6 +185,10 @@ jobs:
     permissions:
       actions: read
       id-token: write
+      attestations: write
+
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
 
     steps:
       - name: Download verified artifact
@@ -233,6 +237,7 @@ jobs:
         uses: aws-actions/amazon-ecr-login@v2
 
       - name: Publish image
+        id: publish
         env:
           PR_NUMBER: ${{ needs.resolve-artifact.outputs.pr }}
           PR_SHA: ${{ needs.resolve-artifact.outputs.sha }}
@@ -252,21 +257,154 @@ jobs:
 
           if [ "$EXISTING" != "None" ]; then
             echo "Image already published: $IMAGE_URI"
-            exit 0
+          else
+            docker tag \
+              "academy-preview-api:pr-${PR_NUMBER}" \
+              "$IMAGE_URI"
+
+            docker push "$IMAGE_URI"
+
+            echo "Published: $IMAGE_URI"
           fi
 
-          docker tag \
-            "academy-preview-api:pr-${PR_NUMBER}" \
-            "$IMAGE_URI"
+          DIGEST=$(aws ecr batch-get-image \
+            --repository-name "$REPOSITORY" \
+            --image-ids "imageTag=${TAG}" \
+            --query 'images[0].imageId.imageDigest' \
+            --output text)
 
-          docker push "$IMAGE_URI"
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "image=${REGISTRY}/${REPOSITORY}@${DIGEST}" >> "$GITHUB_OUTPUT"
 
-          echo "Published: $IMAGE_URI"
+      # Provenance for the pushed digest: ReleaseGuard checks that this workflow, on main, published it.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: 181975986962.dkr.ecr.us-east-1.amazonaws.com/academy-preview-api
+          subject-digest: ${{ steps.publish.outputs.digest }}
+
+  gate:
+    name: ReleaseGuard gate
+    needs: publish-preview-image
+    permissions:
+      contents: read
+      packages: read
+      attestations: write
+      id-token: write
+    uses: kaykygarcia/releaseguard/.github/workflows/gate.yml@main
+    with:
+      image: ${{ needs.publish-preview-image.outputs.image }}
+      policy: academy-preview-api
+      fail-on-reject: false
+      aws-role-arn: arn:aws:iam::181975986962:role/AcademyEcrPublisherRole
+
+  # The deploy does not trust the gate job's output: it looks up the signed decision for the digest.
+  # Set the repository variable RELEASEGUARD_MODE to "audit" to warn instead of blocking.
+  check-approval:
+    name: Check ReleaseGuard approval
+    needs: [resolve-artifact, publish-preview-image, gate]
+    if: ${{ !cancelled() && needs.publish-preview-image.result == 'success' }}
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      attestations: read
+      id-token: write
+      deployments: write
+
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+
+    env:
+      IMAGE: ${{ needs.publish-preview-image.outputs.image }}
+      PR_NUMBER: ${{ needs.resolve-artifact.outputs.pr }}
+      PR_SHA: ${{ needs.resolve-artifact.outputs.sha }}
+      MODE: ${{ vars.RELEASEGUARD_MODE || 'enforce' }}
+
+    steps:
+      - name: Checkout ReleaseGuard
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: kaykygarcia/releaseguard
+          ref: main
+          path: releaseguard
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v6.3.0
+        with:
+          role-to-assume: arn:aws:iam::181975986962:role/AcademyEcrPublisherRole
+          aws-region: us-east-1
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Check signed decision
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          node releaseguard/bin/releaseguard.mjs check --image "$IMAGE" \
+            --attestations-repo "$GITHUB_REPOSITORY" \
+            --signer https://github.com/kaykygarcia/releaseguard/.github/workflows/gate.yml@refs/heads/main \
+            --policy-name academy-preview-api \
+            --output check.json
+          code=$?
+          set -e
+
+          REASON=$(jq -r '.reasons[0] // "unknown"' check.json 2>/dev/null || echo "check did not run")
+          echo "reason=$REASON" >> "$GITHUB_OUTPUT"
+
+          if [ "$code" -eq 0 ]; then
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+          elif [ "$MODE" = audit ]; then
+            echo "::warning::ReleaseGuard would block this preview: $REASON"
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Record blocked preview
+        if: steps.check.outputs.allowed == 'false'
+        uses: actions/github-script@v8
+        env:
+          REASON: ${{ steps.check.outputs.reason }}
+        with:
+          script: |
+            const {owner, repo} = context.repo;
+            const description = `Blocked by ReleaseGuard: ${process.env.REASON}`.slice(0, 140);
+
+            const {data: deployment} = await github.rest.repos.createDeployment({
+              owner, repo,
+              ref: process.env.PR_SHA,
+              environment: `preview-pr-${process.env.PR_NUMBER}`,
+              auto_merge: false,
+              required_contexts: [],
+              transient_environment: true,
+              production_environment: false,
+              description: `Preview for PR #${process.env.PR_NUMBER}`
+            });
+
+            await github.rest.repos.createDeploymentStatus({
+              owner, repo,
+              deployment_id: deployment.id,
+              state: 'failure',
+              description
+            });
+
+            core.setFailed(description);
 
   deploy-preview:
     name: Create or update PR preview
-    needs: [resolve-artifact, publish-preview-image]
-    if: needs.resolve-artifact.outputs.ready == 'true' && needs.publish-preview-image.result == 'success'
+    needs: [resolve-artifact, publish-preview-image, check-approval]
+    if: ${{ !cancelled() && needs.resolve-artifact.outputs.ready == 'true' && needs.publish-preview-image.result == 'success' && needs.check-approval.outputs.allowed == 'true' }}
     runs-on: ubuntu-latest
 
     concurrency:
@@ -283,6 +421,7 @@ jobs:
       PR_SHA: ${{ needs.resolve-artifact.outputs.sha }}
       ECS_CLUSTER: academy-preview-cluster
       ECS_SERVICE: academy-preview-api
+      APPROVED_IMAGE: ${{ needs.publish-preview-image.outputs.image }}
 
     steps:
       - name: Check PR is still open and current
@@ -341,12 +480,8 @@ jobs:
             exit 0
           fi
 
-          DIGEST=$(aws ecr describe-images \
-            --repository-name academy-preview-api \
-            --image-ids "imageTag=pr-${PR_NUMBER}-${PR_SHA}" \
-            --query 'imageDetails[0].imageDigest' --output text)
-
-          IMAGE="181975986962.dkr.ecr.us-east-1.amazonaws.com/academy-preview-api@${DIGEST}"
+          # The digest that was gated, not whatever the tag points to now.
+          IMAGE="$APPROVED_IMAGE"
           SERVICE="academy-preview-pr-${PR_NUMBER}"
           FAMILY="academy-preview-api-pr-${PR_NUMBER}"
 
